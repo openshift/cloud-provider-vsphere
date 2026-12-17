@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/spf13/pflag"
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/yaml"
@@ -30,7 +31,6 @@ import (
 	"k8s.io/cloud-provider-vsphere/pkg/cloudprovider/vsphereparavirtual/controllers/routablepod"
 	"k8s.io/cloud-provider-vsphere/pkg/cloudprovider/vsphereparavirtual/vmoperator/factory"
 	"k8s.io/cloud-provider-vsphere/pkg/cloudprovider/vsphereparavirtual/vmservice"
-	cpcfg "k8s.io/cloud-provider-vsphere/pkg/common/config"
 	k8s "k8s.io/cloud-provider-vsphere/pkg/common/kubernetes"
 )
 
@@ -58,6 +58,12 @@ var (
 	// RouteEnabled if set to true, will start ippool and node controller.
 	RouteEnabled bool
 
+	// nodeRoutesDisabled, if set to true, disables management of Kubernetes node routes.
+	nodeRoutesDisabled bool
+
+	// loadBalancerDisabled, if set to true, disables provisioning and management of load balancers for Kubernetes Services.
+	loadBalancerDisabled bool
+
 	// vpcModeEnabled if set to true, ippool and node controller will process v1alpha1 StaticRoute and v1alpha2 IPPool, otherwise v1alpha1 RouteSet and v1alpha1 IPPool
 	vpcModeEnabled bool
 
@@ -75,6 +81,14 @@ var (
 	// clusterIPFamily is the raw --cluster-ip-family flag; Initialize resolves it
 	// with ParseClusterIPFamily to one of: ipv4, ipv6, ipv4ipv6, or ipv6ipv4.
 	clusterIPFamily string
+
+	// supervisorVMOPIPv6Support declares Supervisor VM Operator IPv6/dual-stack
+	// support (WorkloadIPv6), independently of the Guest cluster IP family.
+	supervisorVMOPIPv6Support bool
+
+	// enableParavirtualInstancesV2 holds the CLI value so operators can
+	// override the cloud config during rollout or rollback.
+	enableParavirtualInstancesV2 bool
 )
 
 func init() {
@@ -89,7 +103,7 @@ func init() {
 			return nil, fmt.Errorf("unable to read cloud configuration from %q [%v]", config, err)
 		}
 
-		var cfg cpcfg.Config
+		var cfg paravirtualCloudConfig
 		err = yaml.Unmarshal(data, &cfg)
 		if err != nil {
 			// we got an error where the decode wasn't related to a missing type
@@ -104,20 +118,60 @@ func init() {
 	flag.StringVar(&podIPPoolType, "pod-ip-pool-type", "", "Specify if Pod IP address is Public or Private routable in VPC network. Valid values are Public and Private")
 	flag.BoolVar(&serviceAnnotationPropagationEnabled, "enable-service-annotation-propagation", false, "If true, will propagate the service annotation to resource in supervisor cluster.")
 	flag.StringVar(&vmopAPIVersion, "vm-operator-api-version", factory.V1alpha2, "the API version to use when communicating with VM Operator in supervisor mode. Valid values are: "+factory.V1alpha2+", "+factory.V1alpha5+", "+factory.V1alpha6)
+	flag.BoolVar(&supervisorVMOPIPv6Support, "supervisor-vmop-ipv6-support", false,
+		"Whether Supervisor VM Operator supports IPv6/dual-stack VirtualMachineServices (WorkloadIPv6). "+
+			"Allows forwarding Service IP family fields, including IPv4, when the selected VM Operator API supports them. "+
+			"This declares support; it does not enable the Supervisor feature or select a VM Operator API version.")
 	flag.StringVar(&clusterIPFamily, "cluster-ip-family", "ipv4",
 		"Cluster IP family for NodeInternalIP ordering and Routable Pods. "+
 			"Valid values (case-insensitive): ipv4 (default), ipv6, ipv4ipv6, ipv6ipv4. "+
-			"Non-ipv4 values require --vm-operator-api-version >= v1alpha6. "+
+			"Non-ipv4 values require --supervisor-vmop-ipv6-support=true and --vm-operator-api-version >= v1alpha6. "+
 			"IPv6 or dual-stack with the route controller additionally requires --enable-vpc-mode=true.")
+	flag.BoolVar(&loadBalancerDisabled, "disable-load-balancer", false, "Disable provisioning and management of load balancers for Kubernetes Services.")
+	flag.BoolVar(&nodeRoutesDisabled, "disable-node-routes", false, "Disable management of Kubernetes node routes.")
+	flag.BoolVar(&enableParavirtualInstancesV2, "enable-paravirtual-instances-v2", false, "If true, expose the InstancesV2 interface in paravirtual mode.")
 }
 
 // newVSphereParavirtual creates a new VSphereParavirtual cloud provider from the given config.
-func newVSphereParavirtual(cfg *cpcfg.Config) (*VSphereParavirtual, error) {
+func newVSphereParavirtual(cfg *paravirtualCloudConfig) (*VSphereParavirtual, error) {
 	cp := &VSphereParavirtual{
 		cfg: cfg,
 	}
 
 	return cp, nil
+}
+
+// isFlagPassed distinguishes an omitted flag from an explicitly supplied value,
+// even when that value equals the default.
+// The CCM's Cobra parser records imported Go flags in pflag, while direct Go
+// flag parsing records them in flag.CommandLine.
+func isFlagPassed(name string) bool {
+	if f := pflag.CommandLine.Lookup(name); f != nil && f.Changed {
+		return true
+	}
+	found := false
+	flag.CommandLine.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+// isInstancesV2Enabled lets operators override the mounted YAML config with an
+// explicit CLI value, including false for rollback. The YAML setting applies
+// when the flag is omitted. With neither setting, V1 remains the default so
+// existing deployments keep their node discovery behavior on upgrade.
+func (cp *VSphereParavirtual) isInstancesV2Enabled() bool {
+	if isFlagPassed("enable-paravirtual-instances-v2") {
+		return enableParavirtualInstancesV2
+	}
+
+	if cp.cfg != nil && cp.cfg.Features.EnableParavirtualInstancesV2 != nil {
+		return *cp.cfg.Features.EnableParavirtualInstancesV2
+	}
+
+	return enableParavirtualInstancesV2
 }
 
 // Initialize initializes the vSphere paravirtual cloud provider.
@@ -157,7 +211,7 @@ func (cp *VSphereParavirtual) Initialize(clientBuilder cloudprovider.ControllerC
 	if err != nil {
 		klog.Fatalf("Invalid --cluster-ip-family: %v", err)
 	}
-	if err := validateIPFamilyConfig(resolvedClusterIPFamily, vmopAPIVersion); err != nil {
+	if err := validateIPFamilyConfig(resolvedClusterIPFamily, vmopAPIVersion, supervisorVMOPIPv6Support); err != nil {
 		klog.Fatalf("Invalid flag combination: %v", err)
 	}
 
@@ -174,17 +228,28 @@ func (cp *VSphereParavirtual) Initialize(clientBuilder cloudprovider.ControllerC
 		klog.Fatalf("Failed to create VM Operator adapter for version %s: %v", vmopAPIVersion, err)
 	}
 
-	routes, err := NewRoutes(clusterNS, kcfg, *cp.ownerReference, vpcModeEnabled, cp.informMgr.GetNodeLister())
-	if err != nil {
-		klog.Errorf("Failed to init Route: %v", err)
+	if !nodeRoutesDisabled {
+		routes, err := NewRoutes(clusterNS, kcfg, *cp.ownerReference, vpcModeEnabled, cp.informMgr.GetNodeLister())
+		if err != nil {
+			klog.Errorf("Failed to init Route: %v", err)
+		} else {
+			cp.routes = routes
+		}
+	} else {
+		klog.V(0).Info("Node Routes interface disabled")
 	}
-	cp.routes = routes
 
-	lb, err := NewLoadBalancer(clusterNS, vmopClient, cp.ownerReference, serviceAnnotationPropagationEnabled)
-	if err != nil {
-		klog.Errorf("Failed to init LoadBalancer: %v", err)
+	if !loadBalancerDisabled {
+		lb, err := NewLoadBalancer(clusterNS, vmopClient, cp.ownerReference, serviceAnnotationPropagationEnabled,
+			serviceIPFamilyFieldsEnabled(supervisorVMOPIPv6Support, vmopAPIVersion))
+		if err != nil {
+			klog.Errorf("Failed to init LoadBalancer: %v", err)
+		} else {
+			cp.loadBalancer = lb
+		}
+	} else {
+		klog.V(0).Info("LoadBalancer interface disabled")
 	}
-	cp.loadBalancer = lb
 
 	klog.Infof("Using cluster IP family: %s", resolvedClusterIPFamily)
 	instances, err := NewInstances(clusterNS, vmopClient, string(resolvedClusterIPFamily))
@@ -192,6 +257,17 @@ func (cp *VSphereParavirtual) Initialize(clientBuilder cloudprovider.ControllerC
 		klog.Errorf("Failed to init Instance: %v", err)
 	}
 	cp.instances = instances
+
+	if cp.isInstancesV2Enabled() {
+		klog.Info("InstancesV2 is enabled for vSphere paravirtual cloud provider")
+		instancesV2, err := NewInstancesV2(clusterNS, vmopClient, string(resolvedClusterIPFamily))
+		if err != nil {
+			klog.Errorf("Failed to init InstancesV2: %v", err)
+		}
+		cp.instancesV2 = instancesV2
+	} else {
+		klog.Info("InstancesV2 is disabled for vSphere paravirtual cloud provider; falling back to v1 Instances")
+	}
 
 	if RouteEnabled {
 		klog.V(0).Info("Starting routable pod controllers")
@@ -221,8 +297,12 @@ func (cp *VSphereParavirtual) Initialize(clientBuilder cloudprovider.ControllerC
 // LoadBalancer returns a balancer interface. Also returns true if the
 // interface is supported, false otherwise.
 func (cp *VSphereParavirtual) LoadBalancer() (cloudprovider.LoadBalancer, bool) {
-	klog.V(1).Info("Enabling load balancer support in vsphere paravirtual cloud provider")
-	return cp.loadBalancer, true
+	if cp.loadBalancer != nil {
+		klog.V(4).Info("LoadBalancer interface is available")
+		return cp.loadBalancer, true
+	}
+	klog.V(4).Info("LoadBalancer interface is not available")
+	return nil, false
 }
 
 // Instances returns an instances interface. Also returns true if the
@@ -232,9 +312,13 @@ func (cp *VSphereParavirtual) Instances() (cloudprovider.Instances, bool) {
 	return cp.instances, true
 }
 
-// InstancesV2 returns an implementation of cloudprovider.InstancesV2.
-// Not implemented; the CPI uses the v1 Instances interface instead.
+// InstancesV2 advertises V2 after opt-in and initialization. Kubernetes prefers
+// V2 when available, so direct callers can retain access to Instances and Zones.
 func (cp *VSphereParavirtual) InstancesV2() (cloudprovider.InstancesV2, bool) {
+	if cp.isInstancesV2Enabled() && cp.instancesV2 != nil {
+		klog.V(1).Info("Enabling InstancesV2 interface on vsphere paravirtual cloud provider")
+		return cp.instancesV2, true
+	}
 	return nil, false
 }
 
@@ -255,8 +339,12 @@ func (cp *VSphereParavirtual) Clusters() (cloudprovider.Clusters, bool) {
 // Routes returns a routes interface along with whether the interface
 // is supported.
 func (cp *VSphereParavirtual) Routes() (cloudprovider.Routes, bool) {
-	klog.V(1).Info("Enabling Routes interface on vsphere paravirtual cloud provider")
-	return cp.routes, true
+	if cp.routes != nil {
+		klog.V(4).Info("Routes interface is available")
+		return cp.routes, true
+	}
+	klog.V(4).Info("Routes interface is not available")
+	return nil, false
 }
 
 // ProviderName returns the cloud provider ID.
